@@ -1,0 +1,77 @@
+name: Atribuição de IA nos commits
+
+# Falha quando um commit novo traz autor, committer ou trailer Co-authored-by associado à Anthropic/Claude.
+# Não altera nenhum commit. Só lê o histórico (contents: read).
+on:
+  pull_request:
+  push:
+    branches: [main, 'claude/**']
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    name: Verificar atribuição
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Baixar o histórico completo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Procurar atribuição à Anthropic ou ao Claude
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -uo pipefail
+          ZERO=0000000000000000000000000000000000000000
+          CLAUDE_NOREPLY='claude(\[bot\])?@users\.noreply\.github\.com'
+          RE_EMAIL="(@anthropic\.com|(^|\+)${CLAUDE_NOREPLY})\$"
+          RE_TRAILER="^[[:space:]]*co-authored-by:.*(@anthropic\.com|[+<[:space:]]${CLAUDE_NOREPLY})>?[[:space:]]*\$"
+
+          # Intervalo: só os commits NOVOS deste evento, nunca o histórico antigo.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE=("$HEAD" --not "$BASE")
+          elif [ -n "$BASE" ] && [ "$BASE" != "$ZERO" ] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            RANGE=("$HEAD" --not "$BASE")
+          else
+            # Branch nova, primeiro push ou push forçado cuja base não existe mais:
+            # só o que não está em nenhuma outra branch do repositório.
+            mapfile -t OUTRAS < <(git for-each-ref --format='%(refname)' refs/remotes/origin | grep -vxF "refs/remotes/origin/${REF_NAME}" | grep -v '/HEAD$')
+            if [ "${#OUTRAS[@]}" -gt 0 ]; then RANGE=("$HEAD" --not "${OUTRAS[@]}"); else RANGE=("$HEAD"); fi
+          fi
+
+          mapfile -t COMMITS < <(git rev-list "${RANGE[@]}")
+          echo "Commits examinados neste evento: ${#COMMITS[@]}"
+
+          found=0
+          for sha in "${COMMITS[@]}"; do
+            ae=$(git log -1 --format=%ae "$sha")
+            ce=$(git log -1 --format=%ce "$sha")
+            subj=$(git log -1 --format=%s "$sha" | cut -c1-70)
+            tipos=()
+            printf '%s' "$ae" | grep -Eiq "$RE_EMAIL" && tipos+=("autor ($ae)")
+            printf '%s' "$ce" | grep -Eiq "$RE_EMAIL" && tipos+=("committer ($ce)")
+            git log -1 --format=%B "$sha" | grep -Eiq "$RE_TRAILER" && tipos+=("trailer Co-authored-by")
+            if [ "${#tipos[@]}" -gt 0 ]; then
+              found=1
+              lista=$(IFS=', '; echo "${tipos[*]}")
+              echo "::error title=Atribuição à Anthropic/Claude::commit ${sha:0:9} (${subj}): ${lista}"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                echo "- \`${sha:0:9}\` ${subj}: ${lista}" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          done
+
+          if [ "$found" -ne 0 ]; then
+            echo "Política: commits só com a identidade de quem revisou e assumiu o trabalho, sem identidade nem trailer da Anthropic/Claude."
+            echo "Nada foi alterado. Corrija o commit indicado e envie de novo."
+            exit 1
+          fi
+          echo "Nenhuma atribuição à Anthropic ou ao Claude nos commits novos."
